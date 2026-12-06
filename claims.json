@@ -2,5 +2,5 @@
   "expected_precision": 0.9130,
   "expected_recall": 0.8405,
   "expected_f1": 0.8753,
-  "how_you_measured": "Measured against the supplied sample_key.csv by restricting the generated output to the 2,500 sampled A IDs and comparing with the 1,649 labeled pairs. This is a sample-only estimate, not an independent hidden-test result."
+  "how_its_measured": "Measured against the supplied sample_key.csv by restricting the generated output to the 2,500 sampled A IDs and comparing with the 1,649 labeled pairs. This is a sample-only estimate, not an independent hidden-test result."
 }
