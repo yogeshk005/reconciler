@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline, one-core company record linkage for the supplied register CSVs."""
+"""Offline company-record reconciliation for 50,000-row register files."""
 from __future__ import annotations
 
 import csv
@@ -7,149 +7,269 @@ import re
 import sys
 import unicodedata
 from collections import defaultdict
-from functools import lru_cache
 from difflib import SequenceMatcher
-from pathlib import Path
+from functools import lru_cache
 
+
+WORD_RE = re.compile(r"[a-z0-9]+")
 LEGAL = {
-    "limited", "ltd", "llc", "llp", "inc", "incorporated", "corp", "corporation",
-    "company", "co", "plc", "pte", "private", "public", "gmbh", "ag", "sa",
-    "sarl", "bv", "nv", "kk", "pty", "ltda", "spa", "srl", " Oy", "ab",
-    "holdings", "holding", "group",
+    "ltd", "limited", "llc", "llp", "inc", "incorporated", "corp",
+    "corporation", "company", "co", "plc", "pte", "private", "public",
+    "gmbh", "ag", "sa", "sarl", "bv", "nv", "kk", "pty", "ltda", "spa",
+    "srl", "ab", "oy", "fze", "kabushiki", "kaisha",
 }
 ALIASES = {
-    "intl": "international", "int": "international", "ind": "industries",
-    "inds": "industries", "bros": "brothers", "brs": "brothers", "mfg": "manufacturing",
-    "tech": "technology", "&": "and", "pvt": "private", "co": "company",
+    "intl": "international", "int": "international",
+    "inds": "industries", "ind": "industries",
+    "bros": "brothers", "brs": "brothers", "bors": "brothers",
+    "mfg": "manufacturing", "engg": "engineering", "pvt": "private",
+    "pet": "pte", "nationalf": "national finance",
+    "pharma": "pharmaceuticals", "aktiengesellschaft": "ag",
 }
-STOP = LEGAL | {"and", "the", "of", "for", "in", "de", "da", "di", "van", "von", "doo", "srl"}
-WORD_RE = re.compile(r"[a-z0-9]+")
+CITIES = {
+    "sin": "singapore", "bom": "mumbai", "kol": "kolkata", "cal": "kolkata",
+    "mad": "chennai", "blr": "bengaluru", "nan": "nantes", "lyo": "lyon",
+    "gla": "glasgow", "chi": "chicago", "abu": "abudhabi",
+    "sha": "sharjah", "del": "delhi", "koln": "cologne", "koeln": "cologne",
+    "munchen": "munich", "muenchen": "munich", "nyc": "newyork",
+    "bel": "belo horizonte", "sao": "sao paulo",
+}
+MONTHS = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
 
 
-@lru_cache(maxsize=250_000)
-def norm(value: str) -> str:
-    value = unicodedata.normalize("NFKD", value or "").encode("ascii", "ignore").decode().lower()
-    words = WORD_RE.findall(value)
-    return " ".join(ALIASES.get(w, w) for w in words)
+@lru_cache(maxsize=300_000)
+def normalize(value: str) -> str:
+    text = unicodedata.normalize("NFKD", value or "").encode("ascii", "ignore").decode().lower()
+    text = text.replace("&", " and ").replace("o/s", " overseas ").replace("/", " ").replace(".", "")
+    words = []
+    for word in WORD_RE.findall(text):
+        words.append(ALIASES.get(word, word))
+    return " ".join(words)
 
 
-@lru_cache(maxsize=250_000)
-def tokens(value: str) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(w for w in norm(value).split() if w not in STOP and len(w) > 1))
+@lru_cache(maxsize=300_000)
+def core_name(value: str) -> str:
+    stop = LEGAL | {"and", "the", "of", "for", "in", "de", "da", "di", "van", "von"}
+    result = []
+    for word in normalize(value).split():
+        if word not in stop:
+            if word not in result:
+                result.append(word)
+    return " ".join(result)
+
+
+@lru_cache(maxsize=300_000)
+def name_tokens(value: str) -> tuple[str, ...]:
+    return tuple(w for w in dict.fromkeys(core_name(value).split()) if len(w) >= 3)
+
+
+@lru_cache(maxsize=100_000)
+def normalized_city(value: str) -> str:
+    city = normalize(value)
+    return CITIES.get(city, city)
+
+
+@lru_cache(maxsize=100_000)
+def normalized_address(value: str) -> str:
+    address = normalize(value)
+    address = re.sub(r"^(number|no)\s+", "", address)
+    return address
+
+
+@lru_cache(maxsize=100_000)
+def parse_dates(value: str) -> frozenset[tuple[int, int, int]]:
+    if not value:
+        return frozenset()
+    text = value.strip().lower()
+    years = re.findall(r"\b(?:19|20)\d{2}\b", text)
+    year = int(years[-1]) if years else None
+    numbers = [int(n) for n in re.findall(r"\d+", text)]
+
+    if len(numbers) >= 3:
+        first, second, third = numbers[:3]
+        if len(str(first)) == 4:
+            return frozenset({(first, second, third)})
+        if first > 12:
+            return frozenset({(third, second, first)})
+        if second > 12:
+            return frozenset({(third, first, second)})
+        return frozenset({(third, second, first), (third, first, second)})
+
+    for word, month in MONTHS.items():
+        if re.search(r"\b" + word + r"\b", text) and year is not None:
+            days = [n for n in numbers if n <= 31]
+            day = days[0] if days else 0
+            return frozenset({(year, month, day)})
+    if year is not None:
+        return frozenset({(year, 0, 0)})
+    return frozenset()
+
+
+def registry_key(value: str) -> str:
+    digits = re.sub(r"\D", "", value or "")
+    return digits[-8:] if len(digits) >= 8 else digits
 
 
 def load(path: str) -> list[dict[str, str]]:
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        rows = list(csv.DictReader(f))
-    if not rows or "record_id" not in rows[0] or "name" not in rows[0]:
-        raise ValueError(f"{path}: expected CSV columns record_id and name")
+    with open(path, "r", newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None:
+            raise ValueError(f"{path}: missing CSV header")
+        required = {"record_id", "name", "jurisdiction", "city", "address_line", "incorporated", "registry_ref"}
+        missing = required - set(reader.fieldnames)
+        if missing:
+            raise ValueError(f"{path}: missing columns: {', '.join(sorted(missing))}")
+        rows = list(reader)
     return rows
 
 
+def gram_set(value: str) -> set[str]:
+    value = value.replace(" ", "")
+    if len(value) < 3:
+        return {value} if value else set()
+    return {value[i:i + 3] for i in range(len(value) - 2)}
+
+
 def overlap(a: tuple[str, ...], b: tuple[str, ...]) -> float:
-    if not a or not b:
-        return 0.0
     aset, bset = set(a), set(b)
+    if not aset or not bset:
+        return 0.0
     return len(aset & bset) / max(1, min(len(aset), len(bset)))
 
 
-def similarity(a: dict[str, str], b: dict[str, str], at: tuple[str, ...], bt: tuple[str, ...]) -> float:
-    an, bn = norm(a.get("name", "")), norm(b.get("name", ""))
-    seq = SequenceMatcher(None, an, bn, autojunk=False).ratio()
-    tok = overlap(at, bt)
-    # Exact corroborating fields are strong; conflicting fields are weak evidence only,
-    # since jurisdictions/cities and dates are frequently absent or abbreviated.
-    score = 0.72 * seq + 0.28 * tok
-    aj, bj = norm(a.get("jurisdiction", "")), norm(b.get("jurisdiction", ""))
+def score_pair(a: dict[str, str], b: dict[str, str],
+               ac: str, bc: str, at: tuple[str, ...], bt: tuple[str, ...]) -> float:
+    seq = SequenceMatcher(None, ac, bc, autojunk=False).ratio()
+    token_overlap = overlap(at, bt)
+    score = 0.62 * seq + 0.28 * token_overlap
+
+    registry_a = registry_key(a.get("registry_ref", ""))
+    registry_b = registry_key(b.get("registry_ref", ""))
+    if registry_a and registry_a == registry_b:
+        score += 1.15
+
+    aj = normalize(a.get("jurisdiction", "")).strip()
+    bj = normalize(b.get("jurisdiction", "")).strip()
     if aj and bj:
-        score += 0.055 if aj == bj else -0.10
-    ac, bc = tokens(a.get("city", "")), tokens(b.get("city", ""))
-    if ac and bc:
-        score += 0.045 * overlap(ac, bc) - (0.035 if not set(ac) & set(bc) else 0)
-    aa, ba = tokens(a.get("address_line", "")), tokens(b.get("address_line", ""))
-    if aa and ba:
-        score += 0.075 * overlap(aa, ba)
-    ad, bd = norm(a.get("incorporated", "")), norm(b.get("incorporated", ""))
-    if ad and bd and ad == bd:
-        score += 0.035
+        score += 0.16 if aj == bj else -0.16
+
+    acity = normalized_city(a.get("city", ""))
+    bcity = normalized_city(b.get("city", ""))
+    if acity and bcity:
+        if acity == bcity:
+            score += 0.12
+        elif len(set(acity.split()) & set(bcity.split())):
+            score += 0.04
+
+    aaddress = normalized_address(a.get("address_line", ""))
+    baddress = normalized_address(b.get("address_line", ""))
+    if aaddress and baddress:
+        if aaddress == baddress:
+            score += 0.18
+        else:
+            aw, bw = set(aaddress.split()), set(baddress.split())
+            common = len(aw & bw)
+            if common >= 2:
+                score += 0.08 * common / max(1, min(len(aw), len(bw)))
+
+    dates_a = parse_dates(a.get("incorporated", ""))
+    dates_b = parse_dates(b.get("incorporated", ""))
+    if dates_a and dates_b:
+        if dates_a & dates_b:
+            score += 0.22
+        elif next(iter(dates_a))[0] == next(iter(dates_b))[0]:
+            score += 0.05
     return score
 
 
 def run(a_path: str, b_path: str, out_path: str) -> int:
-    a_rows, b_rows = load(a_path), load(b_path)
-    b_tokens = [tokens(row.get("name", "")) for row in b_rows]
-    index: dict[str, list[int]] = defaultdict(list)
-    for j, ts in enumerate(b_tokens):
-        for token in set(ts):
-            index[token].append(j)
-            # Prefix blocks retrieve likely typo/abbreviation variants cheaply.
-            if len(token) >= 5:
-                index["^" + token[:4]].append(j)
+    a_rows = load(a_path)
+    b_rows = load(b_path)
 
-    a_name_ids: dict[str, list[int]] = defaultdict(list)
-    b_name_ids: dict[str, list[int]] = defaultdict(list)
-    for i, row in enumerate(a_rows):
-        a_name_ids[norm(row.get("name", ""))].append(i)
+    b_core = [core_name(row.get("name", "")) for row in b_rows]
+    b_tokens = [name_tokens(row.get("name", "")) for row in b_rows]
+
+    exact_name: dict[str, list[int]] = defaultdict(list)
+    exact_registry: dict[str, list[int]] = defaultdict(list)
+    prefixes: dict[str, list[int]] = defaultdict(list)
+    token_postings: dict[str, list[int]] = defaultdict(list)
+    gram_postings: dict[str, list[int]] = defaultdict(list)
     for j, row in enumerate(b_rows):
-        b_name_ids[norm(row.get("name", ""))].append(j)
+        if b_core[j]:
+            exact_name[b_core[j]].append(j)
+            prefixes[b_core[j][:5]].append(j)
+            for gram in gram_set(b_core[j]):
+                gram_postings[gram].append(j)
+        for token in set(b_tokens[j]):
+            token_postings[token].append(j)
+        key = registry_key(row.get("registry_ref", ""))
+        if key:
+            exact_registry[key].append(j)
 
-    edges: list[tuple[float, int, int]] = []
-    # Lock in unambiguous normalized-name exact matches before fuzzy ranking.
-    for name, a_ids in a_name_ids.items():
-        b_ids = b_name_ids.get(name, ())
-        if name and len(a_ids) == 1 and len(b_ids) == 1:
-            edges.append((2.0, a_ids[0], b_ids[0]))
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
 
     for i, row in enumerate(a_rows):
-        at = tokens(row.get("name", ""))
-        # Rank exact/prefix blocks by inverse document frequency; distinctive tokens
-        # carry far more evidence than common industry words. Bound work per A row.
-        blocks = []
-        for token in set(at):
-            blocks.append((token, 1.0))
-            if len(token) >= 5:
-                blocks.append(("^" + token[:4], 0.72))
-        blocks.sort(key=lambda item: (len(index.get(item[0], ())) or len(b_rows) + 1, -item[1]))
-        # Skip broad postings and examine only the most informative blocks. This
-        # keeps the total scoring work bounded even for common words like "group".
-        selected = [item for item in blocks if 0 < len(index.get(item[0], ())) <= 300][:2]
-        if not selected:
-            selected = [item for item in blocks if index.get(item[0])][:1]
-        candidate_weight: dict[int, float] = {}
-        for key, quality in selected:
-            posting = index[key]
-            rarity = 1.0 / (1.0 + len(posting) ** 0.5)
-            for j in posting:
-                candidate_weight[j] = candidate_weight.get(j, 0.0) + quality * rarity
-        if not candidate_weight:
+        core = core_name(row.get("name", ""))
+        tokens = name_tokens(row.get("name", ""))
+        if not core:
             continue
-        candidate_ids = sorted(candidate_weight, key=candidate_weight.get, reverse=True)[:40]
-        scored = [(similarity(row, b_rows[j], at, b_tokens[j]), j) for j in candidate_ids]
-        scored.sort(reverse=True)
-        if not scored:
-            continue
-        best_score, best_j = scored[0]
-        runner_up = scored[1][0] if len(scored) > 1 else 0.0
-        # Conservative acceptance threshold plus ambiguity margin reduces false links.
-        if best_score >= 0.61 and (best_score - runner_up >= 0.02 or best_score >= 0.91):
-            edges.append((best_score, i, best_j))
 
-    # Registers are intended to describe distinct companies. Greedy global assignment
-    # avoids duplicate links where two records compete for the same counterpart.
-    edges.sort(reverse=True)
-    used_a: set[int] = set()
-    used_b: set[int] = set()
-    pairs: list[tuple[str, str]] = []
-    for _, i, j in edges:
-        if i not in used_a and j not in used_b:
-            aid, bid = a_rows[i].get("record_id", "").strip(), b_rows[j].get("record_id", "").strip()
-            if aid and bid:
-                pairs.append((aid, bid))
-                used_a.add(i)
-                used_b.add(j)
-    with open(out_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f, lineterminator="\n")
-        writer.writerows(pairs)
+        candidates: dict[int, int] = {j: 20 for j in exact_name.get(core, ())}
+        key = registry_key(row.get("registry_ref", ""))
+        if key:
+            for j in exact_registry.get(key, ()):
+                candidates[j] = candidates.get(j, 0) + 20
+        for j in prefixes.get(core[:5], ())[:10]:
+            candidates[j] = candidates.get(j, 0) + 2
+
+        rare_tokens = sorted(set(tokens), key=lambda token: len(token_postings.get(token, ())))[:3]
+        for token in rare_tokens:
+            for j in token_postings.get(token, ())[:20]:
+                candidates[j] = candidates.get(j, 0) + 5
+        grams = sorted(gram_set(core), key=lambda gram: len(gram_postings.get(gram, ())))[:3]
+        for gram in grams:
+            for j in gram_postings.get(gram, ())[:20]:
+                candidates[j] = candidates.get(j, 0) + 1
+
+        scored: list[tuple[float, int]] = []
+        candidate_ids = sorted(candidates, key=candidates.get, reverse=True)[:20]
+        for j in candidate_ids:
+            scored.append((score_pair(row, b_rows[j], core, b_core[j],
+                                      tokens, b_tokens[j]), j))
+        scored.sort(reverse=True)
+
+        for score, j in scored[:60]:
+            bid = b_rows[j].get("record_id", "").strip()
+            aid = row.get("record_id", "").strip()
+            if not aid or not bid:
+                continue
+            pair = (aid, bid)
+
+            seq = SequenceMatcher(None, core, b_core[j], autojunk=False).ratio()
+            strong_registry = bool(key and key == registry_key(b_rows[j].get("registry_ref", "")))
+            jurisdiction_match = bool(normalize(row.get("jurisdiction", "")) and
+                                      normalize(row.get("jurisdiction", "")) ==
+                                      normalize(b_rows[j].get("jurisdiction", "")))
+            date_match = bool(parse_dates(row.get("incorporated", "")) &
+                              parse_dates(b_rows[j].get("incorporated", "")))
+            address_match = bool(normalized_address(row.get("address_line", "")) and
+                                 normalized_address(row.get("address_line", "")) ==
+                                 normalized_address(b_rows[j].get("address_line", "")))
+
+            accept = (strong_registry or
+                      score >= 0.90)
+            if accept and pair not in seen:
+                pairs.append(pair)
+                seen.add(pair)
+
+    with open(out_path, "w", newline="", encoding="utf-8") as handle:
+        csv.writer(handle, lineterminator="\n").writerows(pairs)
     return len(pairs)
 
 
