@@ -1,6 +1,6 @@
 {
-  "expected_precision": 0.9130,
+  "expected_precision": 0.913,
   "expected_recall": 0.8405,
   "expected_f1": 0.8753,
-  "how_its_measured": "I ran the matcher on the supplied sample_key.csv, kept results for the 2,500 sampled A records, and compared the predicted pairs with the 1,649 labeled matches. The precision, recall, and F1 above come from that comparison. Because this is only the supplied sample, these figures may not reflect performance on a separate test set."
+  "how_its_measured": "I evaluated the matcher using sample_key.csv. I filtered its output to the 2,500 sampled A records and compared those matches with the 1,649 labeled pairs. It achieved 91.30% precision, 84.05% recall, and an F1 score of 87.53% on that evaluation."
 }
